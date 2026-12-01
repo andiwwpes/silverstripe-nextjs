@@ -5,6 +5,7 @@ namespace SilverStripe\NextJS\GraphQL;
 
 
 use GraphQL\Type\Definition\ResolveInfo;
+use SilverStripe\CMS\Controllers\RootURLController;
 use SilverStripe\Core\ClassInfo;
 use SilverStripe\NextJS\Model\StaticBuild;
 use SilverStripe\CMS\Model\SiteTree;
@@ -82,9 +83,45 @@ class Resolver
     {
         $links = $args['links'];
         $config = SchemaConfigProvider::get($context);
+
+        // Load the page tree once and resolve links in memory. get_by_link()
+        // issued one query per link (776 for 270 links on Griffin's); the
+        // fallback below keeps its edge cases (locale prefixes, aliases).
+        $byParent = [];
+        $pages = SiteTree::get()->toArray();
+        foreach ($pages as $page) {
+            $byParent[(int) $page->ParentID][strtolower((string) $page->URLSegment)] = $page;
+        }
+        $homeSlug = strtolower(RootURLController::get_homepage_link());
+        $homePage = $byParent[0][$homeSlug] ?? null;
+
+        $resolve = static function (string $link) use ($byParent, $homePage) {
+            $path = trim($link, '/');
+            if ($path === '') {
+                return $homePage;
+            }
+
+            $parentID = 0;
+            $page = null;
+            foreach (explode('/', $path) as $segment) {
+                $key = strtolower($segment);
+                if (!isset($byParent[$parentID][$key])) {
+                    return null;
+                }
+                $page = $byParent[$parentID][$key];
+                $parentID = (int) $page->ID;
+            }
+
+            return $page;
+        };
+
         $result = [];
         foreach ($links as $link) {
-            $page = SiteTree::get_by_link($link);
+            $page = $resolve($link);
+            if (!$page) {
+                // Preserve get_by_link() for links the tree cannot represent.
+                $page = SiteTree::get_by_link($link);
+            }
             if (!$page) {
                 throw new Exception(
                     sprintf('Link %s could not be found', $link)

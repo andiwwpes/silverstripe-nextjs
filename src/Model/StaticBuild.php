@@ -3,6 +3,10 @@
 
 namespace SilverStripe\NextJS\Model;
 
+use SilverStripe\CMS\Controllers\RootURLController;
+use SilverStripe\CMS\Model\SiteTree;
+use SilverStripe\Control\Controller;
+use SilverStripe\Control\Director;
 use SilverStripe\Forms\FormAction;
 use SilverStripe\Forms\GridField\GridField;
 use SilverStripe\Forms\GridField\GridFieldAddNewButton;
@@ -186,38 +190,91 @@ class StaticBuild extends DataObject implements PermissionProvider
         $max = $this->Limit;
         $result = ArrayList::create();
         $usedHashes = [];
+        $records = [];
+
+        // Preload the page tree once. Link() otherwise recursed through
+        // Parent() for every record (512 queries for 270 links on Griffin's).
+        $pages = [];
+        foreach (SiteTree::get()->toArray() as $page) {
+            $pages[(int) $page->ID] = $page;
+        }
+        $homeSlug = RootURLController::get_homepage_link();
+
         /* @var StaticBuildCollector $collector */
         foreach ($this->Collectors() as $i => $collector) {
-            $remaining = $max - $result->count();
-            if ($remaining === 0) {
+            $remaining = $max - count($records);
+            if ($remaining <= 0) {
                 break;
             }
             $set = $collector->collect();
-            $limit = min($set->count(), $remaining);
-            $limited = $set->limit($limit);
+            $limited = $set->limit($remaining);
             /* @var DataObject&DataObjectHashExtension&DataObjectNavigationExtension $record */
             foreach ($limited as $record) {
                 if (in_array($record->ClassName, $disallowed)) {
                     continue;
                 }
                 $hash = $record->getHashID();
-                $exists = $usedHashes[$hash] ?? null;
-                if ($exists) {
+                if (isset($usedHashes[$hash])) {
                     continue;
                 }
-                $data = ArrayData::create([
-                    'ID' => $hash,
-                    'CleanLink' => $record->getCleanLink(),
-                    'Link' => $record->Link(),
-                    'Title' => $record->getTitle(),
-                    'Source' => sprintf('[%s]: %s', $i + 1, $collector->getTitle()),
-                ]);
-                $result->push($data);
                 $usedHashes[$hash] = true;
+                $records[] = [$record, $i, $collector, $hash];
             }
         }
 
+        foreach ($records as $entry) {
+            list ($record, $i, $collector, $hash) = $entry;
+            list ($link, $cleanLink) = $this->resolveLinks($record, $pages, $homeSlug);
+
+            $result->push(ArrayData::create([
+                'ID' => $hash,
+                'CleanLink' => $cleanLink,
+                'Link' => $link,
+                'Title' => $record->getTitle(),
+                'Source' => sprintf('[%s]: %s', $i + 1, $collector->getTitle()),
+            ]));
+        }
+
         return $result;
+    }
+
+    /**
+     * @param DataObject $record
+     * @param array $pages
+     * @param string $homeSlug
+     * @return array
+     */
+    private function resolveLinks($record, array $pages, string $homeSlug): array
+    {
+        if (!$record instanceof SiteTree || !isset($pages[(int) $record->ID])) {
+            return [$record->Link(), $record->getCleanLink()];
+        }
+
+        $segments = [];
+        $id = (int) $record->ID;
+        $guard = 0;
+        while ($id && isset($pages[$id]) && $guard++ < 100) {
+            $segments[] = (string) $pages[$id]->URLSegment;
+            $id = (int) $pages[$id]->ParentID;
+        }
+        $segments = array_reverse($segments);
+
+        if (!SiteTree::config()->get('nested_urls') && $segments) {
+            $segments = [end($segments)];
+        }
+
+        if (count($segments) === 1 && $segments[0] === $homeSlug) {
+            $relative = '';
+        } else {
+            $relative = implode('/', $segments);
+        }
+
+        $link = Controller::join_links(Director::baseURL(), $relative);
+        $action = null;
+        $record->extend('updateLink', $link, $action, $relative);
+
+        $clean = preg_replace('#^/|/$#', '', $link);
+        return [$link, empty($clean) ? '/' : $clean];
     }
 
     /**
